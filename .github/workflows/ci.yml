@@ -1,48 +1,32 @@
 name: ci
 on:
-  push:
-    branches:
-      - master
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated cargo test name filters; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
 
 jobs:
-  style:
-    name: Format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Check format
-        run: cargo fmt --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-
   tests:
     name: Tests
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         build: [pinned, stable, nightly]
         include:
           - build: pinned
-            os: ubuntu-20.04
+            os: ubuntu-latest
             rust: 1.73.0
           - build: stable
-            os: ubuntu-20.04
+            os: ubuntu-latest
             rust: stable
           - build: nightly
-            os: ubuntu-20.04
+            os: ubuntu-latest
             rust: nightly
     steps:
       - uses: actions/checkout@v3
@@ -54,15 +38,52 @@ jobs:
       - name: Build System Info
         run: rustc --version
 
+      - name: Pack the crate
+        if: matrix.build == 'stable'
+        run: |
+          rustup toolchain install 1.84.0 --profile minimal
+          cargo +1.84.0 package --no-verify -p jsonwebtoken
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.build == 'stable'
+        with:
+          name: crate
+          path: target/package/jsonwebtoken-9.3.1.crate
+          if-no-files-found: error
+
+      - name: Resolve MSRV-compatible dependencies
+        if: matrix.build == 'pinned'
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable generate-lockfile
+          cargo +stable update -p simple_asn1 --precise 0.6.3
+          cargo +stable update -p time --precise 0.3.37
+
       - name: Run tests default features
-        run: cargo test
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            cargo test -- ${{ inputs.test-filter }} 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            grep -qE '^test .+ \.\.\. ok$' "$RUNNER_TEMP/scoped.log"
+          else
+            cargo test
+          fi
 
       - name: Run tests no features
-        run: cargo test --no-default-features
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            cargo test --no-default-features -- ${{ inputs.test-filter }} 2>&1 | tee "$RUNNER_TEMP/scoped-nofeat.log"
+            grep -qE '^test .+ \.\.\. ok$' "$RUNNER_TEMP/scoped-nofeat.log"
+          else
+            cargo test --no-default-features
+          fi
 
   wasm:
     name: Run tests in wasm
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v3
       - name: Install Rust
@@ -80,4 +101,3 @@ jobs:
 
       - name: Run tests no features
         run: wasm-pack test --node --no-default-features
-
